@@ -3,7 +3,7 @@
 This section implements a **fused attention forward pass kernel of the Flash Attention v2 style** based on **Triton**, which is applicable to the Ascend NPU platform. The implementation supports:
 
 - **Causal and non-causal attention**
-- **Tiling for processing long sequences**
+- **Processing long sequences in tiles**
 - **Max-shifted softmax for numerical stability optimization**
 
 The overall structure contains two core Triton kernels:
@@ -13,7 +13,7 @@ The overall structure contains two core Triton kernels:
 
 The `attention` function is encapsulated as a callable function using PyTorch `autograd.Function` and is verified for precision alignment with `torch_npu.npu_fusion_attention`.
 
-```Python
+```python
 import pytest
 import torch
 import torch_npu
@@ -55,7 +55,7 @@ def _attn_fwd_inner(acc_ptr, l_i, m_i, q,  # Accumulator, local l, local m, quer
         lo, hi = 0, N_CTX  # Process the entire context
 
     # Adjust K and V block pointers to the starting position `lo`
-    K_block_ptr = tl.advance(K_block_ptr, (lo, 0))  # K is [HEAD_DIM, N_CTX], shift along the second dim by lo
+    K_block_ptr = tl.advance(K_block_ptr, (lo, 0))  # K has shape [N_CTX, HEAD_DIM]; advance the sequence axis by lo.
     V_block_ptr = tl.advance(V_block_ptr, (lo, 0))  # V is [N_CTX, HEAD_DIM], shift along the first dim by lo
 
     # Index mapping for the accumulator , used for slicing when HEAD_DIM >= 256
@@ -148,7 +148,7 @@ def _attn_fwd(Q, K, V, M, Out, acc, sm_scale,
     # Current M-dimension block index
     pid = tl.program_id(0)
 
-    for block_idx in range(pid, NUM_BLOCKS, 20):
+    for block_idx in range(pid, NUM_BLOCKS, tl.num_programs(0)):
         task_hz_idx = block_idx // NUM_BLOCKS_M
         task_m_idx = block_idx % NUM_BLOCKS_M
         off_z = task_hz_idx // H
@@ -273,7 +273,7 @@ class _attention(torch.autograd.Function):
 
 
         # Number of NPU cores (adjust based on hardware)
-        num_cores = 20
+        num_cores = triton.runtime.driver.active.utils.get_device_properties(q.device.index)["num_aicore"]
         acc = torch.zeros((q.shape[0], q.shape[1], q.shape[2], HEAD_DIM_K), dtype=torch.float32, device=q.device)
         M = torch.empty((q.shape[0], q.shape[1], q.shape[2]), device=q.device, dtype=torch.float32)
 
@@ -347,9 +347,9 @@ if __name__ == "__main__":
     test_op(4, 32, 4096, 64, causal=False, dtype=torch.float16, BM=128, BN=128)
 ```
 
-Output:
+## Output
 
-```bash
+```output
 [PASSED] Attention shape:(1, 1, 128, 128), BM: 32, BN: 128, dtype: torch.float16
 [PASSED] Attention shape:(1, 1, 128, 128), BM: 64, BN: 128, dtype: torch.bfloat16
 [PASSED] Attention shape:(1, 2, 256, 256), BM: 32, BN: 256, dtype: torch.bfloat16

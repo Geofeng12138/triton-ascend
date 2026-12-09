@@ -4,10 +4,10 @@ This section describes how to implement a matrix multiplication kernel using Tri
 
 ## Compute Kernel
 
-The following Triton kernel implements batched matrix multiplication with bias:
+The following Triton kernel implements matrix multiplication with bias:
 The formula is as follows:
 
-$$ \mathrm{output}[b, i, j] = \sum_{k} x[b, i, k] \cdot y[k, j] + z[b, i, j] $$
+$$ \mathrm{output}[i, j] = \sum_{k} x[i, k] \cdot y[k, j] + z[i, j] $$
 
 Specifically:
 
@@ -67,7 +67,7 @@ def triton_dot_2_Bias(
 
 The following helper functions are used to support the testing and verification of Triton kernels, including PyTorch reference implementation, data type mapping, random tensor generation, and result verification.
 
-```Python
+```python
 def torch_dot_Bias(x0, x1, bias):
     """PyTorch reference implementation: Perform matrix multiplication and add the bias."""
     res = torch.matmul(x0, x1) + bias
@@ -128,7 +128,7 @@ def validate_cmp(dtype, y_cal, y_ref):
 
 ## Parameterized Test
 
-Use `pytest` to verify the parameterization function of the `triton_dot_2_Bias` kernel, covering different combinations of matrix dimensions and data types.
+Use `pytest` to run the parameterized test for the `triton_dot_2_Bias` kernel.
 
 ```python
 # Test case configuration: (A, B, C) indicates that matrix x is (A, B), y is (B, C), and bias/output is (A, C).
@@ -156,7 +156,7 @@ def test_dot_2_Bias(sigtype, A, B, C):
         ans = torch_dot_Bias(x0.to(torch.float32), x1.to(torch.float32), bias.to(torch.float32)).to(dtype)
     else:
         bias = generate_tensor(shape=(A, C), dtype='float32').npu()
-        ans = torch_dot_Bias(x0, x1, bias).to(eval(f"torch.{dtype}"))
+        ans = torch_dot_Bias(x0, x1, bias).to(dtype)
 
     # Initialize the output tensor.
     output = torch.zeros((A, C), dtype=dtype).npu()
@@ -174,10 +174,10 @@ if __name__ == "__main__":
     test_dot_2_Bias("float16", 16, 16, 16)
 ```
 
-**Output example:**
+## Output
 
-```python
+```output
 Test matmul with dtype=float16, shape=(16,16,16) PASSED!
 ```
 
-The preceding logs indicate that the output on Triton is the same as that on PyTorch.
+The preceding logs indicate that the Triton and PyTorch outputs agree within the float16 tolerance (rtol=1e-3, atol=1e-3).

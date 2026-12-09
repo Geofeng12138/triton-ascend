@@ -11,7 +11,7 @@ def TritonToLinalg : Pass<"triton-to-linalg", "mlir::ModuleOp"> {
             "bool", /*default*/"true",
             "generate a global kernel">,
         Option<"namedOps", "named-ops",
-            "bool", /*default*/"false",
+            "bool", /*default*/"true",
             "use linalg named ops instead of linalg.generic">,
         Option<"enableNd2nzOnVector", "enable-nd2nz-on-vector",
             "bool", /*default*/"false",
@@ -26,6 +26,17 @@ def TritonToLinalg : Pass<"triton-to-linalg", "mlir::ModuleOp"> {
             "std::string", /*default*/"\"simd_simt_template\"",
             "Compilation mode: simd, simd_simt_template (or unstructured_in_simt), simt_only">
     ];
+}
+
+def MarkRedundantReduceIndex : Pass<"mark-redundant-reduce-index", "mlir::ModuleOp"> {
+    let summary = "Mark zero-based one-dimensional reduction index inputs as redundant";
+    let description = [{
+        Annotates indexed min/max reductions whose index input is directly
+        produced by a one-dimensional tt.make_range starting at zero with
+        hivm.redundant_reduce_index. Run before TritonToLinalg so the range
+        producer is still available. The input and result values are preserved.
+    }];
+    let constructor = "triton::createMarkRedundantReduceIndexPass()";
 }
 
 def MarkTensorKind : Pass<"mark-tensor-kind", "mlir::ModuleOp"> {

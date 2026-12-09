@@ -1,320 +1,194 @@
-# 自动调优 （Autotune）
+# 自动调优（Autotune）
 
-如果你希望先了解 Triton-Ascend autotune 的推荐用法、`configs=[]` 的含义，以及自动 Tiling 的适用边界，建议先阅读 [Triton-Ascend autotune 使用指南](../autotune_guide.md)。
+Triton Ascend支持两种配置来源：手工列出的`triton.Config`，以及Ascend后端根据kernel生成的候选配置。两种方式都可以用实测延迟选择配置。有关适用范围，见[Triton Ascend autotune使用指南](../autotune_guide.md)。
 
-在本节中，我们将展示使用 Triton 的 autotune 方法自动选择最优的 kernel 配置参数。当前 Triton-Ascend autotune 完全兼容社区 autotune 的使用方法（参考[社区文档](https://triton-lang.org/main/python-api/generated/triton.autotune.html)），即需要用户手动传入一些定义好的 triton.Config，然后 autotune 会通过 benchmark 的方式选择其中的最优 kernel 配置；此外 Triton-Ascend 提供了**进阶的 autotune** 用法，用户无需提供triton kernel 的切分轴、tiling 轴等信息，autotune 会根据triton kernel语义自动解析切分轴、tiling轴等信息，并自动生成一些可能最优的 kernel 配置，然后通过 benchmark 或者 profiling 的方式选择其中的最优配置。
+下面每个Python代码块都可以单独保存为`.py`文件，在装有Triton Ascend和`torch_npu`的NPU环境中直接运行。
 
-说明：
-当前Triton-Ascend autotune支持block size、multibuffer（编译器的优化），因为硬件架构差异不支持num_warps、num_stages参数，未来还会持续增加autotune可调项。
+## 社区autotune使用示例
 
-## 社区 autotune 使用示例
+这个kernel计算`exp(x) + y`。四组手工配置改变块大小`XS`和编译选项`multibuffer`，装饰器为同一个输入长度比较这些配置。`grid`按每组配置的`XS`计算需要启动的program数量。手工配置的接口见[triton.autotune](https://triton-lang.org/main/python-api/generated/triton.autotune.html)。
 
-```Python
-import torch, torch_npu
+```python
+import torch
+import torch_npu
 import triton
 import triton.language as tl
+import triton.backends.ascend.runtime
+from triton.backends.ascend.testing import do_bench_npu
 
-def test_triton_autotune():
 
-    # Return a set of different kernel configurations for autotune testing
-    def get_autotune_config():
-        return [
-            triton.Config({'XS': 1 * 128, 'multibuffer': True}),
-            triton.Config({'XS': 12 * 1024, 'multibuffer': True}),
-            triton.Config({'XS': 12 * 1024, 'multibuffer': False}),
-            triton.Config({'XS': 8 * 1024, 'multibuffer': True}),
-        ]
+@triton.autotune(
+    configs=[
+        triton.Config({"XS": 128, "multibuffer": True}),
+        triton.Config({"XS": 1024, "multibuffer": True}),
+        triton.Config({"XS": 1024, "multibuffer": False}),
+        triton.Config({"XS": 8192, "multibuffer": True}),
+    ],
+    key=["numel"],
+)
+@triton.jit
+def triton_calc_kernel(out_ptr, x_ptr, y_ptr, numel, XS: tl.constexpr):
+    offsets = tl.program_id(0) * XS + tl.arange(0, XS)
+    mask = offsets < numel
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+    y = tl.load(y_ptr + offsets, mask=mask, other=0.0)
+    tl.store(out_ptr + offsets, tl.exp(x) + y, mask=mask)
 
-    @triton.autotune(
-        configs=get_autotune_config(),      # Configuration list
-        key=["numel"],                      # Autotune is triggered when the numel size changes
-    )
-    @triton.jit
-    def triton_calc_kernel(
-        out_ptr0, in_ptr0, in_ptr1, numel,
-        XS: tl.constexpr                  # Block size, controls how much data each thread block processes
-    ):
-        pid = tl.program_id(0)            # Get the ID of the current program
-        idx = pid * XS + tl.arange(0, XS) # Index range processed by the current thread block
-        msk = idx < numel                 # Mask to avoid out-of-bounds access
-
-        # Repeat some computation to simulate load (and test performance) / Repeat computation to simulate load (for perf test)
-        for i in range(10000):
-            tmp0 = tl.load(in_ptr0 + idx, mask=msk, other=0.0)  # Load x0
-            tmp1 = tl.load(in_ptr1 + idx, mask=msk, other=0.0)  # Load x1
-            tmp2 = tl.math.exp(tmp0) + tmp1 + i                # Compute
-            tl.store(out_ptr0 + idx, tmp2, mask=msk)           # Store to output
-
-    # Triton invocation function that automatically uses the autotuned kernel
-    def triton_calc_func(x0, x1):
-        n = x0.numel()
-        y0 = torch.empty_like(x0)
-        grid = lambda meta: (triton.cdiv(n, meta["XS"]), 1, 1)  # Compute the grid size
-        triton_calc_kernel[grid](y0, x0, x1, n)
-        return y0
-
-    # Use PyTorch as the reference implementation for comparison
-    def torch_calc_func(x0, x1):
-        return torch.exp(x0) + x1 + 10000 - 1
-
-    DEV = "npu"                         # Use NPU as the device
-    DTYPE = torch.float32
-    N = 192 * 1024                      # Input length
-    x0 = torch.randn((N,), dtype=DTYPE, device=DEV)  # Random input x0
-    x1 = torch.randn((N,), dtype=DTYPE, device=DEV)  # Random input x1
-    torch_ref = torch_calc_func(x0, x1)              # Get the reference result
-    triton_cal = triton_calc_func(x0, x1)            # Run the Triton kernel
-    torch.testing.assert_close(triton_cal, torch_ref)  # Verify the outputs match
 
 if __name__ == "__main__":
-    test_triton_autotune()
-    print("success: test_triton_autotune")  # Print success flag / Print success message
+    x = torch.rand(192 * 1024, device="npu", dtype=torch.float32)
+    y = torch.rand_like(x)
+    out = torch.empty_like(x)
+    n = x.numel()
+    grid = lambda meta: (triton.cdiv(n, meta["XS"]),)
+
+    def launch():
+        triton_calc_kernel[grid](out, x, y, n)
+
+    launch()
+    torch.testing.assert_close(out, torch.exp(x) + y)
+    latency_ms = do_bench_npu(launch)
+    print(f"device={torch.npu.get_device_name(x.device)}, shape={tuple(x.shape)}, dtype={x.dtype}")
+    print(f"best_config={triton_calc_kernel.best_config}")
+    print(f"mean kernel latency={latency_ms:.4f} ms")
 ```
 
-## 进阶 autotune 使用示例
+第一次调用`launch()`会为当前输入选择配置。校验结果后，`do_bench_npu(launch)`复用该配置，测量多次执行kernel的平均设备耗时（毫秒）。输出中的芯片型号、shape和dtype标明了这次测量的条件；换芯片、shape或dtype后，选中的配置和延迟都可能变化。要查看调优时各候选配置的成绩，可在运行脚本前设置环境变量`TRITON_PRINT_AUTOTUNING=1`。
 
-```Python
-# The following explains the key parameter usage differences between the advanced autotune and the community version
-#
-# configs:
-# - Community autotune (default) requires explicitly passing a set of triton.Config; the framework compiles and benchmarks each config one by one to select the best one
-# - Advanced autotune: the framework automatically generates candidate tiling configs based on the kernel, and compiles and benchmarks each config to select the best one
-# * Note: 1. To enable advanced mode, users must manually import triton.backends.ascend.runtime;
-#        2. If configs=[], the framework automatically generates candidate tiling configs based on the kernel; note that the @triton.autotune decorator must be applied directly on top of @triton.jit,
-#           and no other decorators (e.g. libentry) may be inserted in between;
-#        3. If configs is not empty, the framework will not automatically generate candidate tiling configs;
-#        4. If configs is not empty and hints.auto_gen_config=True, the framework auto-generates Configs and merges them with user-defined Configs for selection;
-#        5. The advanced version supports setting the performance measurement method via os.environ["TRITON_BENCH_METHOD"] = ("npu").
-#
-# hints(Dict[str, str]):
-# Note: 1. hints is optional; if not provided, the framework automatically parses related parameters such as split_params and tiling_params
-#      2. Users can pass hints to generate tiling; this involves split_params, tiling_params, low_dim_axes, and reduction_axes, and all four parameters must be provided together
+例如，以下是该脚本在一台Ascend910B4上的一次输出：
 
-# split_params (Dict[str, str]): A dict of axis name: argument name; argument is the tunable parameter of the split axis, e.g. 'XBLOCK'
-#     The axis name must be in the set of axis names of the parameter keys. Do not prefix the axis name with r
-#     This parameter can be empty; when both split_params and tiling_params are empty, no automatic optimization is performed
-#     The split axis can usually be determined by the `tl.program_id()` kernel-splitting statement
-# tiling_params (Dict[str, str]): A dict of axis name: argument name; argument is the tunable parameter of the tiling axis, e.g. 'XBLOCK_SUB'
-#     The axis name must be in the set of axis names of the parameter keys. Do not prefix the axis name with r
-#     This parameter can be empty; when both split_params and tiling_params are empty, no automatic optimization is performed
-#     The tiling axis can usually be determined by the `tl.arange()` tiling expression
-# low_dim_axes (List[str]): List of axis names of all low-dimension axes; the axis name must be in the set of axis names of the parameter keys
-# reduction_axes (List[str]): List of axis names of all reduction axes; the axis name must be in the set of axis names of the parameter keys, with the prefix r added before the axis name
-# auto_gen_config (bool): Defaults to False; involves the following scenarios
-#     1. If the user has not defined Config, the framework auto-generates Config by default regardless of the auto_gen_config setting;
-#     2. If the user defines Config and auto_gen_config=False, the framework does not auto-generate Config and only uses the user-defined Config;
-#     3. If the user defines Config and auto_gen_config=True, the framework auto-generates Config and merges it with the user-defined Config for selection;
-#
-# key (list[str]/Dict[str,str]):
-# - Pass a list of runtime parameter names; a change in any parameter value triggers regeneration and evaluation of candidate configs
-# Note: 1. If hints passes split axis (split_params), tiling axis (tiling_params), low-dim axis (low_dim_axes), and reduction axis (reduction_axes) parameter info, the key type must be Dict[str,str], as in Example 1:
-#      2. If hints does not pass split axis (split_params), tiling axis (tiling_params), low-dim axis (low_dim_axes), and reduction axis (reduction_axes) parameter info, the key type must be list[str], and the axis info is assigned in parameter order, as in Example 2:
+```text
+device=Ascend910B4, shape=(196608,), dtype=torch.float32
+best_config=XS: 8192, multibuffer: True, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+mean kernel latency=0.0025 ms
+```
 
-Example 1:
-@triton.autotune(
-    configs=[],
-    key={"x":"n_elements"},
-    hints={
-        "split_params":{"x":"BLOCK_SIZE"},
-        "tiling_params":{},
-        "low_dim_axes":["x"],
-        "reduction_axes":[],
-    }
-)
-Example 2:
+## 进阶autotune使用示例
+
+先导入`triton.backends.ascend.runtime`，把`@triton.autotune`直接放在`@triton.jit`上方。此时`configs=[]`会启用Ascend的候选配置生成。传入非空的`configs`时，默认只评估手工配置；设置`hints={"auto_gen_config": True}`可以同时评估自动生成的配置。`key`列出用于缓存选择结果的参数名。
+
+### 显式指定切分轴
+
+向量加法只有一个轴。`hints["axes"]`将轴`x`对应到向量长度`n_elements`，`split_params`指定每个program处理的元素数由`BLOCK_SIZE`控制。显式描述轴时，一起提供`split_params`、`tiling_params`、`low_dim_axes`和`reduction_axes`。这个kernel没有内层分块或规约，相应字段分别填`{}`和`[]`。
+
+```python
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+import triton.backends.ascend.runtime
+from triton.backends.ascend.testing import do_bench_npu
+
+
 @triton.autotune(
     configs=[],
     key=["n_elements"],
+    hints={
+        "axes": {"x": "n_elements"},
+        "split_params": {"x": "BLOCK_SIZE"},
+        "tiling_params": {},
+        "low_dim_axes": ["x"],
+        "reduction_axes": [],
+    },
 )
 @triton.jit
-def add_kernel(
-    x_ptr,  # *Pointer* to the first input vector.
-    y_ptr,  # *Pointer* to the second input vector.
-    output_ptr,  # *Pointer* to the output vector.
-    n_elements,  # Size of the vector.
-    BLOCK_SIZE: tl.constexpr,  # Number of elements each kernel should process.
-    # Note: `constexpr` means it can be determined at compile time, so it can be used as a shape value.
-):
-    pid = tl.program_id(axis=0)  # We use a 1D grid, so the axis is 0.
-    # The offset of the data this kernel will process in memory relative to the starting address.
-    # For example, if you have a vector of length 256 and a block size of 64, each program
-    # will access elements [0:64, 64:128, 128:192, 192:256] respectively.
-    # Note that offsets is a list of pointers:
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    # Create a mask to prevent memory operations from accessing out of bounds.
+def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
-    # Load x and y, masking out extra elements in case the input vector length is not a multiple of the block size.
-    x = tl.load(x_ptr + offsets, mask=mask)
-    y = tl.load(y_ptr + offsets, mask=mask)
-    output = x + y
-    # Write x + y back.
-    tl.store(output_ptr + offsets, output, mask=mask)
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+    y = tl.load(y_ptr + offsets, mask=mask, other=0.0)
+    tl.store(out_ptr + offsets, x + y, mask=mask)
+
+
+if __name__ == "__main__":
+    x = torch.rand(98432, device="npu", dtype=torch.float32)
+    y = torch.rand_like(x)
+    out = torch.empty_like(x)
+    n = x.numel()
+    grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)
+
+    def launch():
+        add_kernel[grid](x, y, out, n)
+
+    launch()
+    torch.testing.assert_close(out, x + y)
+    latency_ms = do_bench_npu(launch)
+    print(f"device={torch.npu.get_device_name(x.device)}, shape={tuple(x.shape)}, dtype={x.dtype}")
+    print(f"best_config={add_kernel.best_config}")
+    print(f"mean kernel latency={latency_ms:.4f} ms")
 ```
-
-说明：
-
-1. Triton-Ascend默认采取benchmark的方式取片上计算时间，当设置环境变量`export TRITON_BENCH_METHOD="npu"`后，会通过`torch_npu.profiler.profile`的方式获取每个kernel配置下的片上计算时间，对于一些triton kernel计算快速的情况，例如小shape算子，相较于默认方式能够获取更准确的计算时间，但是会显著增加整体autotune的时间，请谨慎开启
-2. 目前该进阶用法针对的是 Vector 类算子，不支持 Cube 类算子。更多进阶使用示例可以参考[autotune进阶使用示例](https://gitcode.com/Ascend/triton-ascend/tree/main/third_party/ascend/unittest/autotune_ut/)。
 
 ### 参数自动解析
 
-执行参数自动解析前首先会获取`kernel`函数调用时未传入的参数，**将未传入的参数作为切分轴和分块轴参数的候选项**。
+下面的二维kernel对每个元素加一。调用方为127列显式传入`BLOCK_SIZE=128`。行方向的`XBLOCK`和`XBLOCK_SUB`声明为无默认值的`tl.constexpr`，启动时省略。Ascend autotuner根据它们在分核和循环中的用法生成候选值。运行后可在`best_config`中看到两者最终取值。
 
-```Python
+```python
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+import triton.backends.ascend.runtime
+from triton.backends.ascend.testing import do_bench_npu
+
+
+@triton.autotune(configs=[], key=["n_rows", "n_cols"])
 @triton.jit
-def kernel_func(
-    outputptr,
-    input_ptr,
-    n_rows,
-    n_cols,
-    BLOCK_SIZE: tl.constexpr,
-    XBLOCK: tl.constexpr,
-    XBLOCK_SUB: tl.constexpr,
-):
-    # kernel implementation
-    ...
+def add_one_kernel(x_ptr, out_ptr, n_rows, n_cols, BLOCK_SIZE: tl.constexpr,
+                   XBLOCK: tl.constexpr, XBLOCK_SUB: tl.constexpr):
+    row_start = tl.program_id(0) * XBLOCK
+    for row_idx in tl.range(0, XBLOCK, XBLOCK_SUB):
+        rows = row_start + row_idx + tl.arange(0, XBLOCK_SUB)[:, None]
+        cols = tl.arange(0, BLOCK_SIZE)[None, :]
+        row_mask = rows < min(row_start + XBLOCK, n_rows)
+        col_mask = cols < n_cols
+        mask = row_mask & col_mask
+        offsets = rows * n_cols + cols
+        x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+        tl.store(out_ptr + offsets, x + 1.0, mask=mask)
 
-# XBLOCK and XBLOCK_SUB are not passed, so they are candidates for split axis and tiling axis parameters
-# BLOCK_SIZE is passed as a keyword argument, so it is not a parameter candidate and will not be recognized
-kernel_func[grid](y, x, n_rows, n_cols, BLOCK_SIZE=block_size)
+
+if __name__ == "__main__":
+    x = torch.rand((1025, 127), device="npu", dtype=torch.float32)
+    out = torch.empty_like(x)
+    n_rows, n_cols = x.shape
+    block_size = triton.next_power_of_2(n_cols)
+    grid = lambda meta: (triton.cdiv(n_rows, meta["XBLOCK"]),)
+
+    def launch():
+        add_one_kernel[grid](x, out, n_rows, n_cols, BLOCK_SIZE=block_size)
+
+    launch()
+    torch.testing.assert_close(out, x + 1.0)
+    latency_ms = do_bench_npu(launch)
+    print(f"device={torch.npu.get_device_name(x.device)}, shape={tuple(x.shape)}, dtype={x.dtype}")
+    print(f"best_config={add_one_kernel.best_config}")
+    print(f"mean kernel latency={latency_ms:.4f} ms")
 ```
+
+省略参数依赖于启用上述装饰器，以及后端能识别参数用途并生成配置。只用`@triton.jit`启动这个kernel时，调用方必须提供两个必需的`tl.constexpr`参数。普通Python包装函数直接引用未定义的`XBLOCK`或`XBLOCK_SUB`会触发`NameError`。示例中的`grid`从`meta["XBLOCK"]`读取当前候选值。
 
 #### 切分轴参数解析
 
-切分轴参数解析依据 `tl.program_id()`分核语句来确定 ，系统通过分析程序中 `tl.program_id()` 变量的使用情况及其与其他变量的乘法运算识别潜在的切分轴参数（当前支持直接相乘或通过中间变量间接相乘的场景），并根据候选参数列表（用户未提供的参数）进行过滤。
-
-最后通过掩码比较和 `autotune` 中传入的 `key` 确认当前参数对应的切分轴。
-
-注意：1. 分割轴参数必须要与 `tl.program_id()` 相乘。 2. 必须要进行掩码比较，且该轴对应的key需要直接作为右值或以key为参数的min函数作为右值，才能对应到具体的切分轴，否则会导致参数解析失败。3. 识别出的分割轴参数仅限于候选参数列表，确保只有那些可以通过自动调优动态调整的参数才会被考虑。
-
-```Python
-@triton.autotune(
-    configs=[],
-    key={"n_elements"} # Must be specified
-    ...
-)
-@triton.jit
-def triton_func(...):
-    # case1:
-    pid = tl.program_id(0)
-    block_start = pid * XBLOCK
-    offsets = block_start + tl.arange(0, XBLOCK)
-
-    # case2:
-    block_start = tl.program_id(0) * XBLOCK
-    offsets = block_start + tl.arange(0, XBLOCK)
-
-    # case3:
-    offsets = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)
-
-    # mask compare
-    mask = offsets < n_elements # 1
-    mask = offsets < min(..., n_elements) # 2
-
-# The split axis parameter is resolved as split_params = {"x": "XBLOCK"}
-```
+`row_start = tl.program_id(0) * XBLOCK`让相邻program的起始行相隔`XBLOCK`。`row_mask`将行索引与`min(row_start + XBLOCK, n_rows)`比较，把切分参数关联到`key`中的行数，同时限制最后一批的写入范围。
 
 #### 分块轴参数解析
 
-分块轴参数依据 `tl.arange()` ，`tl.range()`，`range()` 分块语句来确定。通过分析程序中`for` 循环里的 `tl.range()`，`tl.arange()`以及`range()` 的使用情况及其计算得到的变量来识别潜在的分块轴参数，提取 `tl.range()` 或 `range()` 中和 `tl.arange()` 的共同参数，并根据候选参数列表（用户未提供的参数）进行过滤。
-
-最后通过掩码比较和 `autotune` 中传入的 `key` 确认当前参数对应的分块轴。
-
-注意：1. 分块轴参数必须出现在 `tl.arange()` 的调用中，并且需在 `for` 循环中通过 `tl.range()`、`range()` 或整除运算（`//`）参与循环范围的计算。 2. 必须要进行掩码比较，且该轴对应的key需要直接作为右值或以key为参数的min函数作为右值，才能对应到具体的分块轴，否则会导致参数解析失败。3. 识别出的分块轴参数仅限于候选参数列表，确保只有那些可以通过自动调优动态调整的参数才会被考虑。
-
-```Python
-@triton.autotune(
-    key={"n_rows", "n_cols"} # Must be specified
-    ...
-)
-@triton.jit
-def triton_func(...):
-    ...
-    # case 1
-    for row_idx in tl.range(0, XBLOCK, XBLOCK_SUB):
-        row_offsets = row_idx + tl.arange(0, XBLOCK_SUB)[:, None]
-        col_offsets = tl.arange(0, BLOCK_SIZE)[None, :]
-
-    # case 2
-    loops = (XBLOCK + XBLOCK_SUB - 1) // XBLOCK_SUB
-    for loop in range(loops):
-        row_offsets = loop * XBLOCK_SUB + tl.arange(0, XBLOCK_SUB)[:, None]
-        col_offsets = tl.arange(0, BLOCK_SIZE)[None, :]
-
-        ...
-        xmask = row_offsets < n_rows # 1
-        xmask = row_offsets < min(..., n_rows) # 2
-        ymask = col_offsets < n_cols
-
-# The tiling axis parameter is resolved as tiling_params = {"x": "XBLOCK_SUB"}
-# Although BLOCK_SIZE is also used in tl.arange and compared with n_cols to compute the mask, it is not a tiling axis parameter
-```
+在一个program内，`tl.range(0, XBLOCK, XBLOCK_SUB)`每次推进`XBLOCK_SUB`行，`tl.arange(0, XBLOCK_SUB)`生成这一批的行索引。因此`XBLOCK_SUB`成为行分块参数。列方向的`BLOCK_SIZE`也用于`tl.arange`，其值已在启动时固定。
 
 #### 低维轴参数解析
 
-低维轴参数解析依据 `tl.arange()` 分块语句来确定，通过分析程序中 `tl.arange()` 的使用情况及其计算得到的变量来识别潜在的低维轴参数，提取 `tl.arange()` 本身以及它参与计算的变量，通过是否进行切片操作来进行增维，以及通过判断增维维度来进行过滤。
+`rows`通过`[:, None]`增加列维度，`cols`通过`[None, :]`增加行维度。广播后，最后一个维度沿列连续变化。`cols < n_cols`将这个低维轴与列数关联起来。
 
-最后通过掩码比较和 `autotune` 中传入的 `key` 确认当前kernel的低维轴。
+#### 指针参数解析
 
-注意：1. 低维轴必须要通过`tl.arange()`进行计算，并进行切片。并在非最低维进行维度扩充或不参与切片，才会被识别。 2. 若不进行掩码比较则无法对应到具体的低维轴，会导致参数解析失败。
+`tl.load(x_ptr + offsets, ...)`从输入读取，`tl.store(out_ptr + offsets, ...)`向输出写入。解析器通过访存地址识别`x_ptr`和`out_ptr`。地址也可以先赋给局部变量，再传给`tl.load`或`tl.store`。
 
-```Python
-@triton.autotune(
-    key={"n_rows", "n_cols"} # Will be automatically assigned in order as {"x": "n_rows", "y": "n_cols"}
-    ...
-)
-@triton.jit
-def triton_func(...):
-    ...
-    for row_idx in tl.range(0, XBLOCK, XBLOCK_SUB):
-        row_offsets = row_idx + tl.arange(0, XBLOCK_SUB)[:, None]
-        col_offsets = tl.arange(0, BLOCK_SIZE)[None, :]
-
-        xmask = row_offsets < n_rows
-        ymask = col_offsets < n_cols
-
-# The low-dimension axis is resolved as low_dim_axes = {"y"}
-# Although row_offsets is also computed via tl.arange and compared with n_rows to compute the mask, the slicing expands along the low dimension, so x is not a low-dimension axis
-```
-
-#### 参数指针解析
-
-指针类型的参数解析依据该参数是否参与 `tl.load()` 和 `tl.store()` 的访存类语句来确定。
-
-首先解析出kernel函数中的所有参数，之后递归寻找每一个参数参与计算的所有变量。
-
-如果该参数直接参与或该参数计算得到的中间变量间接参与 `tl.load()` 和 `tl.store()` 的第一个参数计算，则认为该参数是一个指针类型参数。
-
-注意：1. 使用 `tl.constexpr` 修饰的变量不会是指针类型的变量，不进行后续解析 2. 只计算参数直接参与或参数经过一次计算得到的中间变量间接参与的访存类语句，若参数进行两次以上计算得到的中间变量不进行统计。
-
-```Python
-@triton.autotune(...)
-@triton.jit
-def triton_func(input_ptr, output_ptr, ...):
-    ...
-    # case1
-    input = tl.load(input_ptr + offsets, mask=mask)
-    tl.store(output_ptr + offsets, input, mask=mask)
-
-    # case2
-    inputs_ptr = input_ptr + offsets
-    input = tl.load(inputs_ptr, mask=mask)
-    outputs_ptr = output_ptr + offsets
-    tl.store(outputs_ptr, input, mask=mask)
-
-# The pointer type parameters are resolved as: input_ptr, output_ptr
-```
+更多Vector、Cube和CV融合算子的示例见[autotune样例目录](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/autotune_ut)。
 
 ## 更多功能
 
-### 自动生成最优配置的 Profiling 结果
+### 自动生成最优配置的profiling结果
 
-```Python
-# Automatically generate profiling results of the current optimal autotune kernel configuration in the `auto_profile_dir` directory, i.e., performance data collected via `torch_npu.profiler.profile`
-# This takes effect in both community autotune usage and advanced autotune usage
-@triton.autotune(
-    auto_profile_dir="./profile_result",
-    ...
-)
-```
+要保存最优配置的性能数据，可在第一个示例已有的`@triton.autotune`参数列表中加入`auto_prof_dir="./profile_result"`。重新运行脚本，调优器实际比较候选配置后，会把所选配置的profiling结果写入该目录。
+
+如需在**候选配置的比较阶段**也采集设备侧耗时，可在运行脚本前设置`TRITON_BENCH_METHOD=npu`。这对短kernel尤其有用，但会增加调优时间。详见[do_bench_npu使用指南](../debug_guide/do_bench_npu_guide.md)。

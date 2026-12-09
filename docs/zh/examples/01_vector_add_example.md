@@ -1,14 +1,14 @@
-# 向量相加 （Vector Addition）
+# 向量相加（Vector Addition）
 
-在本节中，我们将使用 Triton 编写一个简单的向量相加的程序。
+本文档介绍使用Triton实现向量相加的完整流程，涵盖计算内核编写、辅助函数封装与结果验证，适用于需要了解Triton基本编程模式的开发者。
 在此过程中，你会学习到：
 
-- Triton 的基本编程模式。
+- Triton的基本编程模式；
 - 用于定义Triton内核的`triton.jit`装饰器（decorator）。
 
-计算内核:
+## 定义计算内核
 
-```bash
+```python
 import torch
 import torch_npu
 
@@ -20,20 +20,20 @@ import triton.language as tl
 def add_kernel(x_ptr,  # Pointer to the first input vector.
                y_ptr,  # Pointer to the second input vector.
                output_ptr,  # Pointer to the output vector.
-               n_elements,  # Size of the vector.
-               BLOCK_SIZE: tl.constexpr,  # Number of elements each program should process.
-               # Note: `constexpr` marks the variable as a constant.
+               n_elements,  # Number of elements in each vector.
+               BLOCK_SIZE: tl.constexpr,  # Number of elements per program; must be a power of two.
+               # constexpr makes BLOCK_SIZE a compile-time constant.
                ):
-    # Different data is handled by different "processes", so we need to allocate:
-    pid = tl.program_id(axis=0)  # Use a 1D launch grid, so axis is 0.
-    # This program will handle inputs relative to the initial data offset.
-    # For example, if there is a vector of length 256 with a block size of 64, the programs will each access elements [0:64, 64:128, 128:192, 192:256].
-    # Note that offsets is a list of pointers:
+    # Each program computes a different block of the vector.
+    pid = tl.program_id(axis=0)  # The launch grid is one-dimensional, so use axis 0.
+    # Compute the input offsets for this program.
+    # For 256 elements and a block size of 64, the four programs cover [0:64], [64:128], [128:192], and [192:256].
+    # offsets contains element indices relative to the start of the vector.
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    # Create a mask to prevent memory operations from accessing out of bounds.
+    # Mask out elements past the end of the vector.
     mask = offsets < n_elements
-    # Load x and y from DRAM, masking out any extra elements if the input is not a multiple of the block size.
+    # Load x and y from DRAM, masking any unused lanes in the final block.
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
     output = x + y
@@ -43,32 +43,34 @@ def add_kernel(x_ptr,  # Pointer to the first input vector.
 
 创建一个辅助函数用于：
 
-- 生成 z 张量；
-- 用适当的 grid/block sizes 将上述内核加入队列。
+- 生成z张量；
+- 设置启动网格和块大小，然后调用上述内核。
 
-```Python
+```python
 def add(x: torch.Tensor, y: torch.Tensor):
-    # The output must be pre-allocated.
+    # Allocate the output tensor before launching the kernel.
     z = torch.empty_like(x)
     n_elements = z.numel()
-    # The launch grid represents the number of kernel instances that run in parallel.
-    # It can be a Tuple[int] or a Callable(metaparameters) -> Tuple[int].
-    # In this case, a 1D grid is used, where the size is the number of blocks:
+    # The launch grid specifies the number of kernel instances.
+    # It can be a tuple of integers or a callable that maps the kernel metadata to a tuple.
+    # Use a one-dimensional grid with one program per block.
     grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']), )
     # NOTE:
-    #  - Each torch.tensor object is implicitly converted to a pointer to its first element.
-    #  - The `triton.jit` function can produce a callable NPU kernel via the launch grid index.
-    #  - Meta-parameters must be passed in the form of keyword arguments.
+    #  - Each torch.Tensor is implicitly converted to a pointer to its first element.
+    #  - Index the triton.jit function with the launch grid to obtain a callable NPU kernel.
+    #  - Pass the meta-parameters as keyword arguments.
     add_kernel[grid](x, y, z, n_elements, BLOCK_SIZE=1024)
-    # Return the handle to z.
+    # Return the output tensor z.
     return z
 ```
 
-使用上述函数计算两个 `torch.tensor` 对象的 element-wise sum，并测试其正确性：
+## 运行与验证
 
-```Python
+使用上述函数计算两个`torch.tensor`对象的逐元素和，并测试其正确性：
+
+```python
 torch.manual_seed(0)
-size = 98432
+size = 98432  # Choose a length that is not a multiple of the block size to exercise the tail mask.
 x = torch.rand(size, device='npu')
 y = torch.rand(size, device='npu')
 output_torch = x + y
@@ -79,9 +81,9 @@ print(f'The maximum difference between torch and triton is '
       f'{torch.max(torch.abs(output_torch - output_triton))}')
 ```
 
-Out:
+## 输出结果
 
-```bash
+```output
 tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 The maximum difference between torch and triton is 0.0

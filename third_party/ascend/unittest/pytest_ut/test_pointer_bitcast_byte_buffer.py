@@ -136,7 +136,7 @@ def _tensor_multi_addptr_bf16_load(
     tl.store(out_ptr + output_offsets, values)
 
 
-@pytest.mark.skip(reason="The case is not supported on A5, skipping for now. Will be fixed in future.")
+@pytest.mark.skip(reason="The case is not supported on Ascend 950, skipping for now. Will be fixed in future.")
 def test_pointer_bitcast_paged_scale_tensor_offset():
     cache_block_size = 4
     dim = 8
@@ -233,7 +233,7 @@ def test_pointer_bitcast_inside_dynamic_loop():
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
-@pytest.mark.skip(reason="The case is not supported on A5, skipping for now. Will be fixed in future.")
+@pytest.mark.skip(reason="The case is not supported on Ascend 950, skipping for now. Will be fixed in future.")
 def test_pointer_bitcast_tensor_multi_addptr_broadcast_load():
     block_m = 4
     block_n = 32
@@ -266,3 +266,24 @@ def test_pointer_bitcast_tensor_multi_addptr_broadcast_load():
     )
 
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit
+def _load_widened_pointers(src, offsets_ptr, out, SCALAR_OFFSET: tl.constexpr, BLOCK: tl.constexpr):
+    lanes = tl.arange(0, BLOCK)
+    offsets = tl.load(offsets_ptr + lanes)
+    ptrs = (src + SCALAR_OFFSET + offsets).to(tl.pointer_type(tl.int32), bitcast=True)
+    tl.store(out + lanes, tl.load(ptrs))
+
+
+@pytest.mark.parametrize("src_dtype, scalar_offset", [(torch.int16, 0), (torch.uint8, 0), (torch.uint8, 1)])
+def test_pointer_bitcast_runtime_offsets(src_dtype, scalar_offset):
+    words = torch.arange(64, dtype=torch.int32) * 0x01010101 + 0x01020304
+    src = words.view(src_dtype)
+    indices = torch.arange(16, 48, dtype=torch.int32).flip(0)
+    # Both byte-buffer variants address the same words. With a scalar offset of
+    # one, only the sum of the scalar and per-lane offsets is divisible by four.
+    offsets = indices * (words.element_size() // src.element_size()) - scalar_offset
+    out = torch.empty_like(indices, device="npu")
+    _load_widened_pointers[(1, )](src.npu(), offsets.npu(), out, SCALAR_OFFSET=scalar_offset, BLOCK=indices.numel())
+    torch.testing.assert_close(out.cpu(), words[indices.long()], rtol=0, atol=0)
